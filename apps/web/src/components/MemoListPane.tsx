@@ -67,7 +67,9 @@ import { MemoCard } from "./MemoCard";
 import { preopenNotePrintWindow } from "@/lib/note-print-window";
 import { MemoNotebookSites } from "./MemoNotebookSites";
 import { ClipboardCopyNotice } from "./ClipboardCopyNotice";
-import { WeChatCopyProgress } from "./WeChatCopyProgress";
+const WeChatCopyProgress = lazy(() =>
+  import("./WeChatCopyProgress").then((module) => ({ default: module.WeChatCopyProgress })),
+);
 import { cn } from "@/lib/utils";
 import { WORKSPACE_PAGE_TITLE_CLASSNAME } from "@/lib/workspace-ui";
 import type { Notebook, MemoSummary, SharedWithMeMemoSummary, SharedWithMeNotebook } from "@edgeever/shared";
@@ -537,6 +539,7 @@ export const MemoListPane = ({
   const memoSortOptions = useMemo(() => getMemoSortOptions(t), [t]);
   const mobileFilterOptions = useMemo(() => filterOptions.filter((option: any) => option.value !== "all"), [filterOptions]);
   const visibleMemoIds = useMemo(() => memos.map((memo) => memo.id), [memos]);
+  const selectedIndex = selectedMemoId ? visibleMemoIds.indexOf(selectedMemoId) : -1;
   const moveNotebookOptions = useMemo(() => getNotebookMoveOptions(notebooks), [notebooks]);
   const selectedMemosInList = useMemo(() => memos.filter((memo) => selectedMemoIds.has(memo.id)), [memos, selectedMemoIds]);
 
@@ -823,7 +826,7 @@ export const MemoListPane = ({
   }, [onClearSelection, onReplaceSelection, selectedMemoIds, selectionMode, visibleMemoIds]);
 
   useEffect(() => {
-    if (!selectedMemoId || !visibleMemoIds.includes(selectedMemoId) || !isDesktopViewport()) {
+    if (!selectedMemoId || selectedIndex < 0 || !isDesktopViewport()) {
       return;
     }
 
@@ -837,13 +840,8 @@ export const MemoListPane = ({
       return;
     }
 
-    const selectedIndex = visibleMemoIds.indexOf(selectedMemoId);
-    if (selectedIndex < 0) {
-      return;
-    }
-
     memoListVirtualizer.scrollToIndex(selectedIndex, { align: "auto" });
-  }, [memoListVirtualizer, selectedMemoId, visibleMemoIds]);
+  }, [memoListVirtualizer, selectedMemoId, selectedIndex]);
 
   useEffect(() => {
     const wasSelectionMode = previousSelectionModeRef.current;
@@ -1809,7 +1807,11 @@ export const MemoListPane = ({
         </ClipboardCopyNotice>
       )}
 
-      {wechatCopyPending && <WeChatCopyProgress />}
+      {wechatCopyPending && (
+        <Suspense fallback={null}>
+          <WeChatCopyProgress />
+        </Suspense>
+      )}
 
       {wechatCopyNotice && (
         <ClipboardCopyNotice status={wechatCopyNotice}>

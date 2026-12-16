@@ -47,6 +47,7 @@ import {
 import {
   DEFAULT_SHORTCUT_SETTINGS,
   DESKTOP_FOCUS_MODE_STORAGE_KEY,
+  DESKTOP_FOCUS_WIDTH_STORAGE_KEY,
   DESKTOP_READING_PROTECTION_STORAGE_KEY,
   NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY,
   NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY,
@@ -87,6 +88,7 @@ import {
   readNotebookSectionCollapsedPreference,
   readNotebookTreeCollapsedIdsPreference,
   readDesktopFocusModePreference,
+  readDesktopFocusWidthPreference,
   readDesktopReadingProtectionPreference,
   readNotebookSidebarCollapsedPreference,
   readNotebookSidebarWidthPreference,
@@ -101,6 +103,7 @@ import {
   writeNotebookSectionCollapsedPreference,
   writeNotebookTreeCollapsedIdsPreference,
   writeDesktopFocusModePreference,
+  writeDesktopFocusWidthPreference,
   writeDesktopReadingProtectionPreference,
   writeNotebookSidebarCollapsedPreference,
   writeNotebookSidebarWidthPreference,
@@ -190,6 +193,43 @@ describe("desktop focus mode preference", () => {
 
     expect(readDesktopFocusModePreference()).toBe(false);
     expect(() => writeDesktopFocusModePreference(true)).not.toThrow();
+  });
+});
+
+describe("desktop focus width preference", () => {
+  test("defaults to standard and normalizes valid or invalid stored values", () => {
+    const values = installLocalStorage();
+    expect(readDesktopFocusWidthPreference()).toBe("standard");
+
+    values.set(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, "wide");
+    expect(readDesktopFocusWidthPreference()).toBe("wide");
+
+    values.set(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, "full");
+    expect(readDesktopFocusWidthPreference()).toBe("full");
+
+    values.set(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, "unknown");
+    expect(readDesktopFocusWidthPreference()).toBe("standard");
+  });
+
+  test("persists selected presets and falls back when storage throws", () => {
+    const values = installLocalStorage();
+    writeDesktopFocusWidthPreference("wide");
+    expect(values.get(DESKTOP_FOCUS_WIDTH_STORAGE_KEY)).toBe("wide");
+    writeDesktopFocusWidthPreference("full");
+    expect(values.get(DESKTOP_FOCUS_WIDTH_STORAGE_KEY)).toBe("full");
+
+    globalThis.window = {
+      localStorage: {
+        getItem: () => {
+          throw new Error("blocked");
+        },
+        setItem: () => {
+          throw new Error("blocked");
+        },
+      },
+    };
+    expect(readDesktopFocusWidthPreference()).toBe("standard");
+    expect(() => writeDesktopFocusWidthPreference("wide")).not.toThrow();
   });
 });
 
@@ -1216,6 +1256,17 @@ describe("memo list density preference", () => {
 });
 
 describe("memo sort preference", () => {
+  test("remembers each notebook independently and inherits the global sort", () => {
+    installLocalStorage();
+    writeMemoSortPreference("created-desc");
+    writeMemoSortPreference("title-asc", "recipes");
+    expect(readMemoSortPreference("journal")).toBe("created-desc");
+    writeMemoSortPreference("title-desc", "journal");
+    expect(readMemoSortPreference("recipes")).toBe("title-asc");
+    expect(readMemoSortPreference("journal")).toBe("title-desc");
+    expect(readMemoSortPreference()).toBe("created-desc");
+  });
+
   test("round-trips supported sort modes and rejects unknown ones", () => {
     const values = installLocalStorage();
     expect(readMemoSortPreference()).toBe("updated-desc");

@@ -128,7 +128,7 @@ export const createSlashCommandItems = (labels: SlashCommandLabels): SlashComman
   { id: "inline-math", command: "math", group: "insert", icon: Sigma, label: labels.items["inline-math"], keywords: ["latex", "formula", "katex", "公式", "数学", "数式"] },
   { id: "block-math", command: "equation", group: "insert", icon: Sigma, label: labels.items["block-math"], keywords: ["latex", "formula", "display", "katex", "块级公式", "独立公式", "数式"] },
   { id: "attachment", command: "upload", group: "insert", icon: FileUp, label: labels.items.attachment, keywords: ["file", "attachment", "文件", "上传", "附件"] },
-  { id: "note-link", command: "note", group: "insert", icon: Link, label: labels.items["note-link"], keywords: ["link", "memo", "笔记", "引用"] },
+  { id: "note-link", command: "note", group: "insert", icon: Link, label: labels.items["note-link"], keywords: ["link", "memo", "card", "reference", "笔记", "引用", "卡片"] },
   { id: "external-link", command: "link", group: "insert", icon: Link, label: labels.items["external-link"], keywords: ["url", "web", "链接", "网址"] },
 ];
 
@@ -149,7 +149,13 @@ const GROUP_ORDER: SlashCommandGroup[] = ["suggested", "basic", "insert"];
 
 export const SlashCommandMenu = forwardRef<SlashCommandMenuHandle, SlashCommandMenuProps>(
   ({ command, items, labels }, ref) => {
-    const { listRef, selectedItem, handleValueChange } = useCommandSuggestionMenu({
+    const {
+      listRef,
+      selectedItem,
+      pointerSelectionDisabled,
+      handleValueChange,
+      handlePointerMove,
+    } = useCommandSuggestionMenu({
       items,
       command,
       ref,
@@ -159,8 +165,10 @@ export const SlashCommandMenu = forwardRef<SlashCommandMenuHandle, SlashCommandM
       <Command
         aria-label={labels.menu}
         className="w-[min(22rem,calc(100vw-1.5rem))] rounded-xl border border-slate-200 shadow-2xl ring-1 ring-slate-950/5"
+        disablePointerSelection={pointerSelectionDisabled}
         shouldFilter={false}
         value={selectedItem?.id}
+        onPointerMove={handlePointerMove}
         onValueChange={handleValueChange}
       >
         <CommandList ref={listRef} className="max-h-[min(24rem,60dvh)] p-1.5">

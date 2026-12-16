@@ -1,3 +1,4 @@
+import { compareMemoTitleOrder } from "@edgeever/shared/memo-title";
 import type { MemoSummary, Notebook } from "@edgeever/shared";
 import { DEFAULT_MEMO_TITLE } from "@edgeever/shared";
 import { getMobileNotebookSearchVisibleIds } from "@edgeever/shared/mobile-ui";
@@ -11,6 +12,7 @@ export type MemoView = "notebook" | "trash" | "shared";
 export type { MemoFilterMode, MemoSortMode } from "@edgeever/client";
 export type NotebookSortMode = "custom" | "name-asc" | "memo-count-desc" | "updated-desc";
 export type EditorContentAlignment = "start" | "center";
+export type DesktopFocusWidth = "standard" | "wide" | "full";
 export type MemoListDensity = "preview" | "compact";
 export type ShortcutAction =
   | "createMemo"
@@ -148,6 +150,8 @@ export { DEFAULT_MEMO_TITLE };
 
 export const IMAGE_COMPRESSION_STORAGE_KEY = "edgeever.imageCompressionEnabled";
 export const DESKTOP_FOCUS_MODE_STORAGE_KEY = "edgeever.desktopFocusMode";
+export const DESKTOP_FOCUS_WIDTH_STORAGE_KEY = "edgeever.desktopFocusWidth";
+export const DEFAULT_DESKTOP_FOCUS_WIDTH: DesktopFocusWidth = "standard";
 export const NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY = "edgeever.notebookSidebarCollapsed";
 export const NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY = "edgeever.notebookSidebarWidth";
 export const DESKTOP_READING_PROTECTION_STORAGE_KEY = "edgeever.desktopReadingProtection";
@@ -361,6 +365,25 @@ export const writeDesktopFocusModePreference = (enabled: boolean) => {
   }
 };
 
+export const normalizeDesktopFocusWidth = (value: unknown): DesktopFocusWidth =>
+  value === "wide" || value === "full" ? value : DEFAULT_DESKTOP_FOCUS_WIDTH;
+
+export const readDesktopFocusWidthPreference = (): DesktopFocusWidth => {
+  try {
+    return normalizeDesktopFocusWidth(window.localStorage.getItem(DESKTOP_FOCUS_WIDTH_STORAGE_KEY));
+  } catch {
+    return DEFAULT_DESKTOP_FOCUS_WIDTH;
+  }
+};
+
+export const writeDesktopFocusWidthPreference = (width: DesktopFocusWidth) => {
+  try {
+    window.localStorage.setItem(DESKTOP_FOCUS_WIDTH_STORAGE_KEY, normalizeDesktopFocusWidth(width));
+  } catch {
+    // Local storage can be unavailable in private or restricted browser contexts.
+  }
+};
+
 export const readNotebookSidebarCollapsedPreference = () => {
   try {
     return window.localStorage.getItem(NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
@@ -568,18 +591,23 @@ export const writeMemoListWidthPreference = (width: number) => {
   }
 };
 
-export const readMemoSortPreference = (): MemoSortMode => {
+export const readMemoSortPreference = (notebookId?: string | null, globalMode?: MemoSortMode): MemoSortMode => {
   try {
+    if (notebookId) {
+      const override = window.localStorage.getItem(`${MEMO_SORT_STORAGE_KEY}.${notebookId}`);
+      if (MEMO_SORT_VALUES.includes(override as MemoSortMode)) return override as MemoSortMode;
+    }
+    if (globalMode) return globalMode;
     const sortMode = window.localStorage.getItem(MEMO_SORT_STORAGE_KEY);
     return MEMO_SORT_VALUES.includes(sortMode as MemoSortMode) ? (sortMode as MemoSortMode) : "updated-desc";
   } catch {
-    return "updated-desc";
+    return globalMode ?? "updated-desc";
   }
 };
 
-export const writeMemoSortPreference = (sortMode: MemoSortMode) => {
+export const writeMemoSortPreference = (sortMode: MemoSortMode, notebookId?: string | null) => {
   try {
-    window.localStorage.setItem(MEMO_SORT_STORAGE_KEY, sortMode);
+    window.localStorage.setItem(notebookId ? `${MEMO_SORT_STORAGE_KEY}.${notebookId}` : MEMO_SORT_STORAGE_KEY, sortMode);
   } catch {
     // Local storage can be unavailable in private or restricted browser contexts.
   }
@@ -883,16 +911,7 @@ export const sortMemos = (memos: MemoSummary[], sortMode: MemoSortMode, prioriti
     }
 
     if (sortMode === "title-asc" || sortMode === "title-desc") {
-      const titleCompare = getMemoTitle(first.title).localeCompare(getMemoTitle(second.title), "zh-CN", {
-        numeric: true,
-        sensitivity: "base",
-      });
-
-      if (titleCompare !== 0) {
-        return sortMode === "title-desc" ? -titleCompare : titleCompare;
-      }
-
-      return compareDateDesc(first.updatedAt, second.updatedAt);
+      return compareMemoTitleOrder(first, second, sortMode);
     }
 
     if (sortMode === "created-desc") {

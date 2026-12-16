@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
 import { File as ExpoFile } from "expo-file-system";
 import { ActivityIndicator, ChevronDown, ChevronLeft, RotateCcw } from "../components/icons";
-import { BackHandler, KeyboardAvoidingView, Platform, View } from "react-native";
+import { AppState, BackHandler, KeyboardAvoidingView, Platform, View, type AppStateStatus } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Alert, Pressable, Text, TextInput } from "../components/LocalizedText";
 import {
@@ -32,8 +32,15 @@ import { uploadMobileResource } from "../lib/mobile-resource-upload";
 import LocalTiptapEditor, { type LocalTiptapEditorRef } from "../components/LocalTiptapEditor";
 import { SAFE_DOM_WEBVIEW_PROPS } from "../lib/mobile-dom";
 import { safeDomCall } from "../lib/safe-dom-call";
-import { applyMobileEditorUpload, cancelMobileEditorUpload, flushMobileEditor } from "../lib/mobile-editor-controller";
 import {
+  applyMobileEditorUpload,
+  cancelMobileEditorUpload,
+  ensureUploadedResourcesInEditorContent,
+  flushMobileEditor,
+  type UploadedEditorResource,
+} from "../lib/mobile-editor-controller";
+import {
+  getMobileCreateEditorStatusLabel,
   getMobileEditorSaveChrome,
   MOBILE_EDITOR_AUTOSAVE_DELAY_MS,
   shouldScheduleMobileEditorAutosave,
@@ -48,6 +55,12 @@ import {
   type MobileSharedImage,
   type MobileWebClipDraft,
 } from "../lib/mobile-web-clip";
+import {
+  collectClipRehostImageUrls,
+  rehostWeChatClipImages,
+  replaceClipImageUrlsInDoc,
+  replaceClipImageUrlsInMarkdown,
+} from "../lib/mobile-wechat-clip-images";
 import { useMobileEditorResourceActions } from "../hooks/useMobileEditorResourceActions";
 import { useMobileEditorUploadAsset } from "../hooks/useMobileEditorUploadAsset";
 import { useMobileSelectionAi } from "../hooks/useMobileSelectionAi";
@@ -153,6 +166,7 @@ export const CreateMemoModal = ({
   onCreated,
   onQueued,
   syncQueueScope,
+  updateMutation,
 }: {
   baseUrl: string;
   client?: ReturnType<typeof useSession>["client"];
@@ -167,6 +181,7 @@ export const CreateMemoModal = ({
   onDismiss: () => void;
   onQueued: () => void | Promise<void>;
   syncQueueScope: string;
+  updateMutation?: MobileMemoUpdateMutation;
 }) => {
   const sessionState = useSession();
   const client = clientProp ?? sessionState.client;
@@ -186,10 +201,18 @@ export const CreateMemoModal = ({
   );
   const contentJsonRef = useRef<TiptapDoc>(markdownToDoc(""));
   const contentMarkdownRef = useRef("");
+  const contentSnapshotRef = useRef(JSON.stringify(contentJsonRef.current));
   const draftVersionRef = useRef(0);
   const draftWriteBarrier = useMemo(createMobileDraftWriteBarrier, []);
   const flushResolverRef = useRef<(() => void) | null>(null);
   const materializedMemoRef = useRef<MemoDetail | null>(null);
+  const [hasMaterializedMemo, setHasMaterializedMemo] = useState(false);
+  const savingMaterializedRef = useRef(false);
+  const materializedSavePromiseRef = useRef<Promise<MemoDetail | null> | null>(null);
+  const [savingMaterialized, setSavingMaterialized] = useState(false);
+  const [materializedSaveError, setMaterializedSaveError] = useState<string | null>(null);
+  const dirtyRef = useRef(false);
+  const [autosaveGeneration, setAutosaveGeneration] = useState(0);
   const [notebookId, setNotebookId] = useState(fallbackNotebookId);
   const [title, setTitle] = useState("");
   const [tagsText, setTagsText] = useState("");
@@ -203,7 +226,11 @@ export const CreateMemoModal = ({
   const [imageOperation, setImageOperation] = useState<"idle" | "creating" | "uploading">("idle");
   const imageOperationRef = useRef(imageOperation);
   const sharedImagesHandledRef = useRef(false);
-  const [importingSharedImages, setImportingSharedImages] = useState(initialSharedImages.length > 0);
+  const initialRehostUrls = useMemo(() => collectClipRehostImageUrls(initialDraft), []);
+  const clipImagesHandledRef = useRef(false);
+  const [importingSharedImages, setImportingSharedImages] = useState(
+    initialSharedImages.length > 0 || (initialRehostUrls.length > 0 && Boolean(client)),
+  );
   const [sharedImageImportFailed, setSharedImageImportFailed] = useState(false);
   const failedSharedImageUrisRef = useRef(new Set<string>());
   const shareHandoffStartedRef = useRef(false);
@@ -282,11 +309,14 @@ export const CreateMemoModal = ({
     setTemplatePickerOpen(false);
     userEditedSinceOpenRef.current = false;
     draftVersionRef.current = 0;
+    dirtyRef.current = false;
+    setMaterializedSaveError(null);
 
     if (initialDraft) {
       const markdown = initialDraft.contentMarkdown;
       contentMarkdownRef.current = markdown;
       contentJsonRef.current = markdownToDoc(markdown);
+      contentSnapshotRef.current = JSON.stringify(contentJsonRef.current);
       setTitle(initialDraft.title);
       setTagsText(initialDraft.tagsText);
       setContentMarkdown(markdown);
@@ -300,6 +330,7 @@ export const CreateMemoModal = ({
 
     contentMarkdownRef.current = "";
     contentJsonRef.current = markdownToDoc("");
+    contentSnapshotRef.current = JSON.stringify(contentJsonRef.current);
     setTitle("");
     setTagsText("");
     setContentMarkdown("");
@@ -349,12 +380,16 @@ export const CreateMemoModal = ({
     const doc = markdownToDoc(markdown);
     contentMarkdownRef.current = markdown;
     contentJsonRef.current = doc;
+    contentSnapshotRef.current = JSON.stringify(doc);
     setTitle(seed.title);
     setTagsText(seed.tagsText);
     setContentMarkdown(markdown);
     draftVersionRef.current += 1;
     userEditedSinceOpenRef.current = true;
+    dirtyRef.current = true;
     setDirty(true);
+    setMaterializedSaveError(null);
+    setAutosaveGeneration((current) => current + 1);
     // In-place body replace — never remount DomWebView (remount costs ~1s and breaks Android IME).
     pushBodyToEditor(doc);
     scheduleBodyKeyboard(80);
@@ -380,42 +415,121 @@ export const CreateMemoModal = ({
     if (!draftLoaded || !dirty || isWebClipDraft) {
       return;
     }
-    const draftVersion = draftVersionRef.current;
     const timeout = setTimeout(() => {
-      void persistCurrentDraft().then((written) => {
-        if (written && !submitStartedRef.current && draftVersionRef.current === draftVersion) {
-          setDirty(false);
-        }
-      }).catch(() => undefined);
+      // Persist crash-recovery draft only; `dirty` clears solely after the memo
+      // itself is written to SQLite + server/outbox.
+      void persistCurrentDraft().catch(() => undefined);
     }, 350);
     return () => clearTimeout(timeout);
   }, [contentMarkdown, dirty, draftLoaded, isWebClipDraft, persistCurrentDraft, tagsText, targetNotebookId, title]);
+
+  const flushEditor = useCallback(() => flushMobileEditor(editorRef, flushResolverRef), []);
+
+  const saveMaterializedMemo = useCallback(async (options?: { force?: boolean }): Promise<MemoDetail | null> => {
+    if (materializedSavePromiseRef.current) {
+      const previous = await materializedSavePromiseRef.current.catch(() => null);
+      if (!dirtyRef.current && !options?.force) {
+        return materializedMemoRef.current ?? previous;
+      }
+    }
+    const currentMemo = materializedMemoRef.current;
+    if (!currentMemo || !targetNotebookIdRef.current) {
+      return null;
+    }
+    const nextTitle = titleRef.current.trim() || DEFAULT_MEMO_TITLE;
+    const nextMarkdown = contentMarkdownRef.current.trim();
+    const nextTags = parseTags(tagsTextRef.current);
+    const nextNotebookId = targetNotebookIdRef.current;
+    const matchesCurrent =
+      (currentMemo.title?.trim() || DEFAULT_MEMO_TITLE) === nextTitle
+      && currentMemo.contentMarkdown.trim() === nextMarkdown
+      && currentMemo.notebookId === nextNotebookId
+      && JSON.stringify(currentMemo.tags) === JSON.stringify(nextTags);
+    if (matchesCurrent && !dirtyRef.current) {
+      return currentMemo;
+    }
+    if (matchesCurrent && !options?.force) {
+      dirtyRef.current = false;
+      setDirty(false);
+      setMaterializedSaveError(null);
+      return currentMemo;
+    }
+
+    const versionAtStart = draftVersionRef.current;
+    savingMaterializedRef.current = true;
+    setSavingMaterialized(true);
+    setMaterializedSaveError(null);
+
+    const runPromise = (async () => {
+      try {
+        const payload: MobileMemoUpdatePayload = {
+          title: nextTitle,
+          contentJson: contentJsonRef.current,
+          contentMarkdown: nextMarkdown,
+          notebookId: nextNotebookId,
+          tags: nextTags,
+        };
+        let savedMemo: MemoDetail;
+        if (updateMutation) {
+          savedMemo = await updateMutation.mutateAsync({ memo: currentMemo, payload });
+        } else {
+          const optimisticMemo = createOptimisticMemo(currentMemo, payload);
+          await upsertLocalMemo(dataScope, optimisticMemo);
+          await queueMobileMemoUpdate(syncQueueScope, {
+            memoId: currentMemo.id,
+            expectedRevision: currentMemo.revision,
+            expectedContentHash: currentMemo.contentHash,
+            title: optimisticMemo.title ?? DEFAULT_MEMO_TITLE,
+            contentMarkdown: optimisticMemo.contentMarkdown,
+            notebookId: optimisticMemo.notebookId,
+            tags: optimisticMemo.tags,
+          });
+          void onQueued();
+          savedMemo = optimisticMemo;
+        }
+        materializedMemoRef.current = savedMemo;
+        if (options?.force) {
+          await clearMobileMemoDraft(savedMemo.id);
+        } else {
+          await draftWriteBarrier.enqueue(() => clearMobileMemoDraft(savedMemo.id));
+        }
+        if (draftVersionRef.current === versionAtStart) {
+          dirtyRef.current = false;
+          setDirty(false);
+        } else {
+          dirtyRef.current = true;
+          setDirty(true);
+          setAutosaveGeneration((current) => current + 1);
+        }
+        return savedMemo;
+      } catch (saveError) {
+        setMaterializedSaveError(saveError instanceof Error ? saveError.message : "保存失败");
+        if (options?.force) {
+          throw saveError;
+        }
+        return null;
+      } finally {
+        savingMaterializedRef.current = false;
+        setSavingMaterialized(false);
+        materializedSavePromiseRef.current = null;
+      }
+    })();
+
+    materializedSavePromiseRef.current = runPromise;
+    return runPromise;
+  }, [dataScope, draftWriteBarrier, onQueued, syncQueueScope, updateMutation]);
 
   const createMutation = useMutation({
     mutationFn: async () => {
       if (!targetNotebookId) {
         throw new Error("请先创建一个笔记本");
       }
-      const materializedMemo = materializedMemoRef.current;
-      if (materializedMemo) {
-        const optimisticMemo = createOptimisticMemo(materializedMemo, {
-          title: titleRef.current.trim() || DEFAULT_MEMO_TITLE,
-          contentJson: contentJsonRef.current,
-          contentMarkdown: contentMarkdownRef.current.trim(),
-          notebookId: targetNotebookIdRef.current,
-          tags: parseTags(tagsTextRef.current),
-        });
-        await upsertLocalMemo(dataScope, optimisticMemo);
-        await queueMobileMemoUpdate(syncQueueScope, {
-          memoId: materializedMemo.id,
-          expectedRevision: materializedMemo.revision,
-          expectedContentHash: materializedMemo.contentHash,
-          title: optimisticMemo.title ?? DEFAULT_MEMO_TITLE,
-          contentMarkdown: optimisticMemo.contentMarkdown,
-          notebookId: optimisticMemo.notebookId,
-          tags: optimisticMemo.tags,
-        });
-        return optimisticMemo;
+      if (materializedMemoRef.current) {
+        const saved = await saveMaterializedMemo({ force: true });
+        if (!saved) {
+          throw new Error("保存失败");
+        }
+        return saved;
       }
       const now = new Date().toISOString();
       const temporaryId = `local:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 10)}`;
@@ -474,9 +588,13 @@ export const CreateMemoModal = ({
       setContentMarkdown("");
       contentMarkdownRef.current = "";
       contentJsonRef.current = markdownToDoc("");
+      contentSnapshotRef.current = JSON.stringify(contentJsonRef.current);
       materializedMemoRef.current = null;
+      setHasMaterializedMemo(false);
       draftVersionRef.current += 1;
+      dirtyRef.current = false;
       setDirty(false);
+      setMaterializedSaveError(null);
       void onQueued();
       onCreated(memo);
     },
@@ -485,6 +603,7 @@ export const CreateMemoModal = ({
       draftWriteBarrier.unblock();
       setSubmitStarted(false);
       draftVersionRef.current += 1;
+      dirtyRef.current = true;
       setDirty(true);
       if (!isWebClipDraft) {
         void persistCurrentDraft().catch(() => undefined);
@@ -503,6 +622,7 @@ export const CreateMemoModal = ({
       throw new Error("当前无法连接实例，请稍后重试");
     }
     setImageOperation("creating");
+    await flushEditor();
     const response = await client.createMemo({
       notebookId: targetNotebookIdRef.current,
       title: titleRef.current.trim() || DEFAULT_MEMO_TITLE,
@@ -510,6 +630,7 @@ export const CreateMemoModal = ({
       tags: parseTags(tagsTextRef.current),
     });
     materializedMemoRef.current = response.memo;
+    setHasMaterializedMemo(true);
     await upsertLocalMemo(dataScope, response.memo);
     if (!isWebClipDraft) {
       await clearMobileNewMemoDraft(dataScope);
@@ -521,29 +642,64 @@ export const CreateMemoModal = ({
     return response.memo;
   };
 
-  const uploadImageAsset = async (asset: MobileImageUploadAsset | null, keepBusy = false) => {
+  const persistUploadedResources = async (
+    entries: Array<{ fallbackFilename: string; resource: UploadedEditorResource }>
+  ) => {
+    if (entries.length === 0 || !materializedMemoRef.current) {
+      return;
+    }
+    await flushEditor();
+    const ensured = ensureUploadedResourcesInEditorContent({
+      attachmentPrefix: getMobileCatalog(resolvedLocale).mobile.common.attachmentPrefix,
+      contentJson: contentJsonRef.current,
+      contentMarkdown: contentMarkdownRef.current,
+      resources: entries,
+    });
+    if (ensured.changed) {
+      contentJsonRef.current = ensured.contentJson;
+      contentMarkdownRef.current = ensured.contentMarkdown;
+      contentSnapshotRef.current = JSON.stringify(ensured.contentJson);
+      setContentMarkdown(ensured.contentMarkdown);
+      pushBodyToEditor(ensured.contentJson);
+    }
+    dirtyRef.current = true;
+    draftVersionRef.current += 1;
+    setDirty(true);
+    await persistCurrentDraft().catch(() => undefined);
+    await saveMaterializedMemo();
+  };
+
+  const uploadImageAsset = async (
+    asset: MobileImageUploadAsset | null,
+    keepBusy = false,
+  ): Promise<{ fallbackFilename: string; resource: UploadedEditorResource } | null | undefined> => {
     let uploadId: string | null = null;
     try {
       if (!asset) {
-        return;
+        return null;
       }
       const isImage = asset.mimeType?.startsWith("image/") ?? false;
       if (isImage) {
         uploadId = createMobileImageUploadId();
-        const previewDataUrl = await createLocalImagePreviewDataUrl(asset);
+        const previewDataUrl = await createLocalImagePreviewDataUrl(asset).catch(() => "");
         safeDomCall(() => editorRef.current?.beginImageUpload(uploadId, previewDataUrl));
       }
       const memo = await materializeMemoForImage();
       setImageOperation("uploading");
       const uploadAsset = await prepareUploadAsset(asset, imageCompressionEnabled);
       const { resource } = await uploadMobileResource(client!, memo.id, uploadAsset);
-      applyMobileEditorUpload(editorRef, resource, uploadId, uploadAsset.name || (resource.kind === "image" ? "图片" : "附件"));
-      if (resource.kind === "image" && !keepBusy) {
-        safeDomCall(() => editorRef.current?.finishImageBatch([resource.url]));
+      const fallbackFilename = uploadAsset.name || (resource.kind === "image" ? "图片" : "附件");
+      applyMobileEditorUpload(editorRef, resource, uploadId, fallbackFilename);
+      const entry = { fallbackFilename, resource };
+      if (!keepBusy) {
+        if (resource.kind === "image") {
+          safeDomCall(() => editorRef.current?.finishImageBatch([resource.url]));
+        }
+        await persistUploadedResources([entry]);
       }
       failedSharedImageUrisRef.current.delete(asset.uri);
       setSharedImageImportFailed(failedSharedImageUrisRef.current.size > 0);
-      return resource.kind === "image" ? resource.url : null;
+      return entry;
     } catch (error) {
       cancelMobileEditorUpload(editorRef, uploadId);
       if (asset && initialSharedImages.some((image) => image.uri === asset.uri)) {
@@ -556,6 +712,7 @@ export const CreateMemoModal = ({
         // sharing again or creating another remote memo.
         { text: "重试", onPress: () => { void uploadImageAsset(asset); } },
       ]);
+      return undefined;
     } finally {
       if (!keepBusy) setImageOperation("idle");
     }
@@ -564,15 +721,24 @@ export const CreateMemoModal = ({
   const pickAndUploadImage = async () => {
     const assets = await pickUploadAssets();
     if (!assets.length) return;
+    const entries: Array<{ fallbackFilename: string; resource: UploadedEditorResource }> = [];
     const sources: string[] = [];
     setImageOperation("uploading");
     try {
       for (const asset of assets) {
-        const source = await uploadImageAsset(asset, true);
-        if (source === undefined) break;
-        if (source) sources.push(source);
+        const uploaded = await uploadImageAsset(asset, true);
+        if (uploaded === undefined) break;
+        if (uploaded) {
+          entries.push(uploaded);
+          if (uploaded.resource.kind === "image") sources.push(uploaded.resource.url);
+        }
       }
-      safeDomCall(() => editorRef.current?.finishImageBatch(sources));
+      if (sources.length > 0) {
+        safeDomCall(() => editorRef.current?.finishImageBatch(sources));
+      }
+      if (entries.length > 0) {
+        await persistUploadedResources(entries);
+      }
     } finally {
       setImageOperation("idle");
     }
@@ -584,17 +750,116 @@ export const CreateMemoModal = ({
     }
     sharedImagesHandledRef.current = true;
     void (async () => {
+      const keepBusy = initialSharedImages.length > 1;
+      const entries: Array<{ fallbackFilename: string; resource: UploadedEditorResource }> = [];
+      const sources: string[] = [];
       try {
         for (const image of initialSharedImages) {
-          if (await uploadImageAsset(image) === undefined) {
+          const uploaded = await uploadImageAsset(image, keepBusy);
+          if (uploaded === undefined) {
             setSharedImageImportFailed(true);
+          } else if (uploaded) {
+            entries.push(uploaded);
+            if (uploaded.resource.kind === "image") sources.push(uploaded.resource.url);
+          }
+        }
+        if (keepBusy) {
+          if (sources.length > 0) {
+            safeDomCall(() => editorRef.current?.finishImageBatch(sources));
+          }
+          if (entries.length > 0) {
+            await persistUploadedResources(entries);
           }
         }
       } finally {
+        if (keepBusy) {
+          setImageOperation("idle");
+        }
         setImportingSharedImages(false);
       }
     })();
   }, [editorReady, initialSharedImages]);
+
+  useEffect(() => {
+    if (!editorReady || clipImagesHandledRef.current || initialRehostUrls.length === 0) {
+      return;
+    }
+    clipImagesHandledRef.current = true;
+    if (!client) {
+      setImportingSharedImages(false);
+      return;
+    }
+    let mounted = true;
+    void (async () => {
+      try {
+        const memo = await materializeMemoForImage();
+        if (!mounted) return;
+        setImageOperation("uploading");
+        const result = await rehostWeChatClipImages({
+          urls: initialRehostUrls,
+          memoId: memo.id,
+          imageCompressionEnabled,
+          deps: {
+            uploadResource: (id, asset) => uploadMobileResource(client, id, asset),
+          },
+        });
+        if (!mounted) return;
+        if (result.replacements.size > 0) {
+          await flushEditor();
+          if (!mounted) return;
+          const replacedDoc = replaceClipImageUrlsInDoc(contentJsonRef.current, result.replacements);
+          if (replacedDoc.changed) {
+            contentJsonRef.current = replacedDoc.contentJson;
+            const nextMarkdown = docToMarkdown(replacedDoc.contentJson);
+            contentMarkdownRef.current = nextMarkdown;
+            contentSnapshotRef.current = JSON.stringify(replacedDoc.contentJson);
+            setContentMarkdown(nextMarkdown);
+            pushBodyToEditor(replacedDoc.contentJson);
+          } else {
+            const nextMarkdown = replaceClipImageUrlsInMarkdown(contentMarkdownRef.current, result.replacements);
+            if (nextMarkdown !== contentMarkdownRef.current) {
+              const nextDoc = markdownToDoc(nextMarkdown);
+              contentJsonRef.current = nextDoc;
+              contentMarkdownRef.current = nextMarkdown;
+              contentSnapshotRef.current = JSON.stringify(nextDoc);
+              setContentMarkdown(nextMarkdown);
+              pushBodyToEditor(nextDoc);
+            }
+          }
+          dirtyRef.current = true;
+          draftVersionRef.current += 1;
+          setDirty(true);
+          await saveMaterializedMemo();
+        }
+        if (result.failedUrls.length > 0 && mounted) {
+          Alert.alert(
+            result.replacements.size === 0 ? translate("图片转存失败") : translate("部分图片转存失败"),
+            result.replacements.size === 0
+              ? translate("微信图片未能转存为笔记附件，已保留原图片链接，不影响保存当前剪藏。")
+              : formatMobileCopy(
+                translate("有 {count} 张微信图片未能转存为笔记附件，已保留原图片链接，其余图片已保存。"),
+                { count: result.failedUrls.length },
+              ),
+          );
+        }
+      } catch {
+        if (mounted) {
+          Alert.alert(
+            translate("图片转存失败"),
+            translate("微信图片未能转存为笔记附件，已保留原图片链接，不影响保存当前剪藏。"),
+          );
+        }
+      } finally {
+        if (mounted) {
+          setImageOperation("idle");
+          setImportingSharedImages(false);
+        }
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [client, editorReady, imageCompressionEnabled, initialRehostUrls, translate]);
 
   const markDirty = () => {
     if (submitStartedRef.current) {
@@ -602,10 +867,61 @@ export const CreateMemoModal = ({
     }
     userEditedSinceOpenRef.current = true;
     draftVersionRef.current += 1;
+    dirtyRef.current = true;
     setDirty(true);
+    setMaterializedSaveError(null);
+    setAutosaveGeneration((current) => current + 1);
   };
 
-  const flushEditor = () => flushMobileEditor(editorRef, flushResolverRef);
+  useEffect(() => {
+    if (!hasMaterializedMemo || !materializedMemoRef.current || !shouldScheduleMobileEditorAutosave({
+      active: draftLoaded,
+      closing: submitStarted,
+      dirty,
+      ready: editorReady,
+      saving: savingMaterialized,
+      uploading: imageOperation !== "idle" || importingSharedImages,
+    })) {
+      return;
+    }
+    const timeout = setTimeout(() => {
+      void flushEditor().then(() => saveMaterializedMemo());
+    }, MOBILE_EDITOR_AUTOSAVE_DELAY_MS);
+    return () => clearTimeout(timeout);
+  }, [
+    autosaveGeneration,
+    contentMarkdown,
+    dirty,
+    draftLoaded,
+    editorReady,
+    flushEditor,
+    hasMaterializedMemo,
+    imageOperation,
+    importingSharedImages,
+    saveMaterializedMemo,
+    savingMaterialized,
+    submitStarted,
+    tagsText,
+    targetNotebookId,
+    title,
+  ]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState: AppStateStatus) => {
+      if (
+        nextState === "active"
+        || !materializedMemoRef.current
+        || !dirtyRef.current
+        || submitStartedRef.current
+        || createPendingRef.current
+        || imageOperationRef.current !== "idle"
+      ) {
+        return;
+      }
+      void flushEditor().then(() => saveMaterializedMemo());
+    });
+    return () => subscription.remove();
+  }, [flushEditor, saveMaterializedMemo]);
 
   const submitCreateMemo = async () => {
     if (submitStartedRef.current || createPendingRef.current || imageOperationRef.current !== "idle") {
@@ -613,6 +929,9 @@ export const CreateMemoModal = ({
     }
     submitStartedRef.current = true;
     setSubmitStarted(true);
+    if (materializedSavePromiseRef.current) {
+      await materializedSavePromiseRef.current.catch(() => null);
+    }
     const draftsDrained = draftWriteBarrier.blockAndDrain();
     try {
       await flushEditor();
@@ -658,6 +977,7 @@ export const CreateMemoModal = ({
     deleteResource,
     downloadResource,
     loadEditorResource,
+    openResourceWithApp,
     renameResource,
     saveResourceAs,
     selectResource,
@@ -689,6 +1009,13 @@ export const CreateMemoModal = ({
         style: styles.createMemoEditor,
       }}
       onChange={async (contentJson) => {
+        const nextSnapshot = JSON.stringify(contentJson);
+        if (nextSnapshot === contentSnapshotRef.current) {
+          flushResolverRef.current?.();
+          flushResolverRef.current = null;
+          return;
+        }
+        contentSnapshotRef.current = nextSnapshot;
         contentJsonRef.current = contentJson;
         const markdown = docToMarkdown(contentJson);
         contentMarkdownRef.current = markdown;
@@ -723,8 +1050,19 @@ export const CreateMemoModal = ({
           <ChevronLeft color={submitStarted || createMutation.isPending || imageOperation !== "idle" ? "#cbd5e1" : "#0f172a"} size={30} />
         </Pressable>
         <View style={styles.createMemoHeaderActions}>
-          <Text style={[styles.createMemoStatus, (submitStarted || createMutation.isPending) && styles.createMemoStatusActive]}>
-            {imageOperation === "creating" ? "正在创建" : imageOperation === "uploading" ? "正在上传" : submitStarted || createMutation.isPending || dirty ? "保存中" : editorReady ? "已保存" : "准备中"}
+          <Text style={[styles.createMemoStatus, (submitStarted || createMutation.isPending || savingMaterialized) && styles.createMemoStatusActive]}>
+            {getMobileCreateEditorStatusLabel({
+              createPending: createMutation.isPending,
+              dirty,
+              editorReady,
+              imageOperation,
+              importingSharedImages,
+              materialized: hasMaterializedMemo,
+              saveError: Boolean(materializedSaveError),
+              saving: savingMaterialized,
+              sharedImageImportFailed,
+              submitStarted,
+            })}
           </Text>
           <Pressable
             accessibilityLabel={translate("模板")}
@@ -788,8 +1126,8 @@ export const CreateMemoModal = ({
           {!editorReady ? <MobileEditorStartupOverlay onRetry={retryEditorStartup} timedOut={editorStartup.timedOut} /> : null}
         </View>
 
-        {createMutation.error ? (
-          <Text style={styles.errorText}>{createMutation.error instanceof Error ? createMutation.error.message : "创建失败"}</Text>
+        {createMutation.error || materializedSaveError ? (
+          <Text style={styles.errorText}>{createMutation.error instanceof Error ? createMutation.error.message : materializedSaveError ?? "创建失败"}</Text>
         ) : null}
       </View>
       <NotebookPickerModal
@@ -823,6 +1161,7 @@ export const CreateMemoModal = ({
         onClose={() => setResourceTarget(null)}
         onDelete={deleteResource}
         onDownload={downloadResource}
+        onOpenWith={openResourceWithApp}
         onRename={renameResource}
         onSaveAs={saveResourceAs}
         target={resourceTarget}
@@ -1076,6 +1415,7 @@ export const RichEditorModal = ({
 
     let uploadId: string | null = null;
     const sources: string[] = [];
+    const uploadedEntries: Array<{ fallbackFilename: string; resource: UploadedEditorResource }> = [];
     uploadingRef.current = true;
     setUploading(true);
     setError(null);
@@ -1084,12 +1424,14 @@ export const RichEditorModal = ({
         const isImage = asset.mimeType?.startsWith("image/") ?? false;
         uploadId = isImage ? createMobileImageUploadId() : null;
         if (isImage && uploadId) {
-          const previewDataUrl = await createLocalImagePreviewDataUrl(asset);
+          const previewDataUrl = await createLocalImagePreviewDataUrl(asset).catch(() => "");
           safeDomCall(() => editorRef.current?.beginImageUpload(uploadId, previewDataUrl));
         }
         const uploadAsset = await prepareUploadAsset(asset, imageCompressionEnabled);
         const { resource } = await uploadMobileResource(client, memo.id, uploadAsset);
-        applyMobileEditorUpload(editorRef, resource, uploadId, uploadAsset.name || (resource.kind === "image" ? "图片" : "附件"));
+        const fallbackFilename = uploadAsset.name || (resource.kind === "image" ? "图片" : "附件");
+        applyMobileEditorUpload(editorRef, resource, uploadId, fallbackFilename);
+        uploadedEntries.push({ fallbackFilename, resource });
         if (resource.kind === "image") sources.push(resource.url);
         uploadId = null;
       }
@@ -1097,9 +1439,30 @@ export const RichEditorModal = ({
       cancelMobileEditorUpload(editorRef, uploadId);
       setError(uploadError instanceof Error ? uploadError.message : "附件上传失败");
     } finally {
-      safeDomCall(() => editorRef.current?.finishImageBatch(sources));
+      if (sources.length > 0) {
+        safeDomCall(() => editorRef.current?.finishImageBatch(sources));
+      }
+      if (uploadedEntries.length > 0) {
+        await flushEditor();
+        const ensured = ensureUploadedResourcesInEditorContent({
+          attachmentPrefix: getMobileCatalog(resolvedLocale).mobile.common.attachmentPrefix,
+          contentJson: contentJsonRef.current,
+          contentMarkdown: contentMarkdownRef.current,
+          resources: uploadedEntries,
+        });
+        if (ensured.changed) {
+          contentJsonRef.current = ensured.contentJson;
+          contentMarkdownRef.current = ensured.contentMarkdown;
+          contentSnapshotRef.current = JSON.stringify(ensured.contentJson);
+          safeDomCall(() => editorRef.current?.setContent(contentSnapshotRef.current));
+        }
+        markAutosaveDirty();
+      }
       uploadingRef.current = false;
       setUploading(false);
+      if (uploadedEntries.length > 0) {
+        await save();
+      }
     }
   };
 
@@ -1108,6 +1471,7 @@ export const RichEditorModal = ({
     deleteResource,
     downloadResource,
     loadEditorResource,
+    openResourceWithApp,
     renameResource,
     saveResourceAs,
     selectResource,
@@ -1312,6 +1676,7 @@ export const RichEditorModal = ({
           onClose={() => setResourceTarget(null)}
           onDelete={deleteResource}
           onDownload={downloadResource}
+          onOpenWith={openResourceWithApp}
           onRename={renameResource}
           onSaveAs={saveResourceAs}
           target={resourceTarget}

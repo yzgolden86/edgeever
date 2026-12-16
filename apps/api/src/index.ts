@@ -1,3 +1,4 @@
+import { backfillMemoTitleFeed } from "./memo-title-backfill";
 import { D1_MIGRATION_DAILY_ALLOWANCE, runOnlineTableMigration } from "./table-storage-migration";
 import { compactSharedMemo, readActiveTableStorage, readSharedMemoMarkdown } from "./table-memo-storage";
 import { SharedTableStore } from "./shared-table-store";
@@ -112,6 +113,7 @@ import { registerMemoRoutes } from "./memo-routes";
 import { registerScheduledTaskRoutes } from "./scheduled-task-routes";
 import { registerConnectorRoutes } from "./connector-routes";
 import { registerWorkspaceExtensionRoutes } from "./workspace-extension-routes";
+import { registerVideoResolveRoutes } from "./video-resolve-routes";
 import { registerBackupRoutes } from "./backup-routes";
 import { registerMcpRoutes } from "./mcp-routes";
 import { executeWorkspaceTool } from "./mcp-tool-executor";
@@ -144,6 +146,7 @@ import { registerMemoShareRoutes, registerPublicShareRoutes } from "./share-rout
 import { registerInternalShareRoutes } from "./internal-share-routes";
 import { registerPublicTableFormRoutes, registerTableFormRoutes } from "./table-form-routes";
 import { registerPublicPendingResourceRoutes } from "./pending-resource-routes";
+import { registerPublicResourceDownloadRoutes } from "./resource-download-routes";
 import {
   deleteStoredObjects,
   getActiveObjectStorageConfig,
@@ -321,6 +324,7 @@ registerPublicShareRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) })
 registerPublicNotebookShareRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 registerPublicTableFormRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 registerPublicPendingResourceRoutes(app);
+registerPublicResourceDownloadRoutes(app);
 registerPublicPublishImageRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 
 registerAuthRoutes(app, {
@@ -420,6 +424,7 @@ registerSyncRoutes(app, {
 registerSharedTableRoutes(app);
 registerImportRoutes(app);
 registerTagRoutes(app);
+registerVideoResolveRoutes(app);
 registerPosterRenderRoutes(app);
 registerPluginDistributionRoutes(app);
 registerScheduledTaskRoutes(app);
@@ -597,6 +602,7 @@ const worker = {
 
     if (controller.cron === "*/5 * * * *") {
       ctx.waitUntil(runOnlineTableMigration(runtimeEnv.storage.db, 4, D1_MIGRATION_DAILY_ALLOWANCE));
+      ctx.waitUntil(backfillMemoTitleFeed(runtimeEnv.storage.db));
       ctx.waitUntil(backfillSearchDocumentsBatch(runtimeEnv.storage.db).catch((error) => {
         console.warn("[search] scheduled segmentation backfill failed", error);
       }));
@@ -1078,6 +1084,7 @@ const resetDemoData = async (
       db.prepare(`DELETE FROM memo_shares`),
       db.prepare(`DELETE FROM notebook_shares`),
       db.prepare(`DELETE FROM pending_resources`),
+      db.prepare(`DELETE FROM resource_download_tokens`),
       db.prepare(`DELETE FROM mobile_sync_changes`),
       db.prepare(`DELETE FROM memo_search_documents`),
       db.prepare(`DELETE FROM resources`),
@@ -1096,6 +1103,8 @@ const resetDemoData = async (
              note_prose_palette = NULL,
              note_prose_custom_css = NULL,
              note_prose_custom_colors = NULL,
+             note_prose_code_collapse_style = NULL,
+             note_prose_code_collapse_min_lines = NULL,
              updated_at = ?`
       ).bind(now),
     ];
